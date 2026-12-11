@@ -7,12 +7,13 @@ A modern, fast, full-stack real-time chat application built with **React**, **Vi
 ## ✨ Features
 
 - ⚡ **Real-Time Communication**: Instant messaging powered by WebSockets via Socket.IO.
-- 🏷️ **Multi-Room & Channels**: Preset rooms (`#General`, `#Tech`, `#Gaming`, `#Random`) or create any custom room instantly.
+- 🏷️ **Multi-Room & In-App Channel Switching**: Switch between preset rooms (`#General`, `#Tech`, `#Gaming`, `#Random`) or create/join custom rooms directly from the sidebar with live room user counts.
+- 💬 **Replies, Reactions, Edit & Delete**: Reply to specific messages with clickable jump-to-original quotes, toggle emoji reactions (`👍`, `❤️`, `😂`, `😮`, `🎉`, `🔥`), edit your own messages inline, and delete messages in real time.
 - 👥 **Live Online User List**: See real-time active participants inside each chat room with custom gradient avatars.
-- ⌨️ **Live Typing Indicators**: Visual feedback when members are actively typing messages.
-- 📜 **Message History Buffer**: Newly joined users receive recent messages sent in that channel.
-- 🔔 **System Announcements**: Alerts when members join or leave a room.
-- 😀 **Quick Emoji Picker**: Instant emoji reactions (`😀`, `🔥`, `👍`, `❤️`, `🎉`, `🚀`, etc.).
+- ⌨️ **Live Typing Indicators**: Visual feedback when members are actively typing messages (automatically cleared on room switch or disconnect).
+- 📜 **Message History Buffer**: Newly joined users receive up to 100 recent messages sent in that channel.
+- 🔔 **System Announcements**: Alerts when members join, switch rooms, or leave a channel.
+- 😀 **Quick Emoji Toolbar**: Instant emoji insertion (`😀`, `🔥`, `👍`, `❤️`, `🎉`, `🚀`, `😂`, `👋`).
 - 📱 **Mobile Responsive & Modern UI**: Sleek dark-mode aesthetic with glassmorphism, responsive sidebar drawer, and smooth auto-scrolling.
 - 🌐 **Zero-Config LAN Support**: Automatically detects your computer's local IP (`window.location.hostname`) so you and your friends can test from phones, laptops, and tablets on the same Wi-Fi network without manually editing code!
 - 🪟 **Portable Windows Launchers**: Double-click `.bat` scripts with relative pathing that run anywhere.
