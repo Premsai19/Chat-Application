@@ -1,4 +1,4 @@
-# 💬 Chat Application 3.0
+# 💬 Chat Application
 
 A modern, fast, full-stack real-time chat application built with **React**, **Vite**, **Express**, and **Socket.IO**. Supports multi-room channels, live active user rosters, typing indicators, recent message history, and seamless local area network (LAN) multi-device testing.
 
@@ -23,7 +23,7 @@ A modern, fast, full-stack real-time chat application built with **React**, **Vi
 ## 🏗️ Project Architecture
 
 ```
-Chat-Application3/
+Chat-Application/
 ├── client/                     # Frontend (React 18 + Vite)
 │   ├── public/                 # Static assets & favicons
 │   ├── src/
