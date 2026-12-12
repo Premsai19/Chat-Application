@@ -9,6 +9,9 @@ A modern, fast, full-stack real-time chat application built with **React**, **Vi
 - ⚡ **Real-Time Communication**: Instant messaging powered by WebSockets via Socket.IO.
 - 🏷️ **Multi-Room & In-App Channel Switching**: Switch between preset rooms (`#General`, `#Tech`, `#Gaming`, `#Random`) or create/join custom rooms directly from the sidebar with live room user counts.
 - 💬 **Replies, Reactions, Edit & Delete**: Reply to specific messages with clickable jump-to-original quotes, toggle emoji reactions (`👍`, `❤️`, `😂`, `😮`, `🎉`, `🔥`), edit your own messages inline, and delete messages in real time.
+- ✉️ **Direct Messages (1-on-1)**: Start private conversations with any online user from the sidebar with live unread badge counters, typing indicators, replies, reactions, edit, and delete.
+- 💾 **Persistent Chat History**: Custom rooms, channel messages, and DM threads are persisted to disk (`server/data/chat-store.json`) and restored across server restarts.
+- 🌓 **Dark/Light Theme & Alerts**: Instant dark/light theme toggle, clickable URL links, optional sound chimes, and browser notifications.
 - 👥 **Live Online User List**: See real-time active participants inside each chat room with custom gradient avatars.
 - ⌨️ **Live Typing Indicators**: Visual feedback when members are actively typing messages (automatically cleared on room switch or disconnect).
 - 📜 **Message History Buffer**: Newly joined users receive up to 100 recent messages sent in that channel.

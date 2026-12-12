@@ -19,11 +19,68 @@ function getAvatarColor(name) {
   return colors[Math.abs(hash) % colors.length];
 }
 
-function generateClientId() {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
+function getOrCreateTabClientId() {
+  const storageKey = 'chat_tab_client_id';
+  try {
+    const existing = window.sessionStorage.getItem(storageKey);
+    if (existing) return existing;
+    const created =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `client-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    window.sessionStorage.setItem(storageKey, created);
+    return created;
+  } catch {
+    return `client-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   }
-  return `client-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function makeDmKey(idA, idB) {
+  return [String(idA), String(idB)].sort().join('::');
+}
+
+function playNotificationSound() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(660, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.08);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.22);
+    osc.onended = () => ctx.close().catch(() => {});
+  } catch {
+    // Audio playback may be blocked prior to user interaction
+  }
+}
+
+function renderMessageText(text) {
+  if (!text) return null;
+  const urlRegex = /(https?:\/\/[^\s]+)/g;
+  const parts = text.split(urlRegex);
+  return parts.map((part, idx) => {
+    if (/^https?:\/\/[^\s]+$/.test(part)) {
+      return (
+        <a
+          key={idx}
+          href={part}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="message-link"
+        >
+          {part}
+        </a>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
 }
 
 const PRESET_ROOMS = ['General', 'Tech', 'Gaming', 'Random'];
@@ -31,9 +88,41 @@ const QUICK_EMOJIS = ['😀', '🔥', '👍', '❤️', '🎉', '🚀', '😂', 
 const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '🎉', '🔥'];
 
 export default function App() {
-  // Stable per-tab client identifier so own messages/reactions work across reconnects
-  const clientIdRef = useRef(generateClientId());
+  const clientIdRef = useRef(getOrCreateTabClientId());
   const clientId = clientIdRef.current;
+
+  // Theme & Notification preferences
+  const [theme, setTheme] = useState(() => {
+    try {
+      return window.localStorage.getItem('chat_theme') || 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
+  const [notificationsEnabled, setNotificationsEnabled] = useState(() => {
+    try {
+      return window.localStorage.getItem('chat_notifications') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    try {
+      window.localStorage.setItem('chat_theme', theme);
+    } catch {
+      // ignore storage failure
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('chat_notifications', String(notificationsEnabled));
+    } catch {
+      // ignore storage failure
+    }
+  }, [notificationsEnabled]);
 
   // Join form state
   const [username, setUsername] = useState('');
@@ -54,12 +143,20 @@ export default function App() {
   const [message, setMessage] = useState('');
   const [messages, setMessages] = useState([]);
   const [onlineUsers, setOnlineUsers] = useState([]);
+  const [onlineDirectory, setOnlineDirectory] = useState([]);
   const [roomList, setRoomList] = useState(
     PRESET_ROOMS.map((name) => ({ name, userCount: 0, isPreset: true }))
   );
   const [newRoomInput, setNewRoomInput] = useState('');
   const [typingUsers, setTypingUsers] = useState({});
+  const [dmTypingUsers, setDmTypingUsers] = useState({});
   const [sidebarOpen, setSidebarOpen] = useState(false);
+
+  // Active conversation: room vs 1-on-1 DM
+  const [activeView, setActiveView] = useState({ type: 'room', room: 'General' });
+  const [dmThreads, setDmThreads] = useState({});
+  const [unreadDms, setUnreadDms] = useState({});
+  const [knownPeers, setKnownPeers] = useState({});
 
   // Interactive message action states
   const [replyingTo, setReplyingTo] = useState(null);
@@ -75,24 +172,46 @@ export default function App() {
   const inputRef = useRef(null);
   const prevLastMessageIdRef = useRef(null);
 
-  // Scroll to bottom only when new messages arrive or typing bar activates
-  const lastMsgId = messages.length > 0 ? messages[messages.length - 1].id : null;
-  const typingCount = Object.keys(typingUsers).length;
+  // Refs for socket event callbacks so they always read fresh state
+  const activeViewRef = useRef(activeView);
+  const notificationsEnabledRef = useRef(notificationsEnabled);
+  useEffect(() => {
+    activeViewRef.current = activeView;
+  }, [activeView]);
+  useEffect(() => {
+    notificationsEnabledRef.current = notificationsEnabled;
+  }, [notificationsEnabled]);
+
+  const activeDmKey =
+    activeView.type === 'dm' ? makeDmKey(clientId, activeView.targetClientId) : null;
+  const displayedMessages =
+    activeView.type === 'dm' ? dmThreads[activeDmKey] || [] : messages;
+
+  const lastMsgId =
+    displayedMessages.length > 0
+      ? displayedMessages[displayedMessages.length - 1].id
+      : null;
+
+  const activeTypingNames =
+    activeView.type === 'dm'
+      ? dmTypingUsers[activeView.targetClientId]
+        ? [activeView.targetUsername]
+        : []
+      : Object.values(typingUsers);
 
   useEffect(() => {
     if (lastMsgId && lastMsgId !== prevLastMessageIdRef.current) {
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
     prevLastMessageIdRef.current = lastMsgId;
-  }, [lastMsgId]);
+  }, [lastMsgId, activeView]);
 
   useEffect(() => {
-    if (typingCount > 0) {
+    if (activeTypingNames.length > 0) {
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [typingCount]);
+  }, [activeTypingNames.length]);
 
-  // Clean up socket and timers on unmount
   useEffect(() => {
     return () => {
       if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
@@ -101,7 +220,6 @@ export default function App() {
     };
   }, [socket]);
 
-  // Close reaction picker when clicking outside
   useEffect(() => {
     if (!openReactionForId) return;
     const handleDocClick = () => setOpenReactionForId(null);
@@ -109,8 +227,43 @@ export default function App() {
     return () => document.removeEventListener('click', handleDocClick);
   }, [openReactionForId]);
 
+  const triggerAlert = (title, body) => {
+    if (!notificationsEnabledRef.current) return;
+    playNotificationSound();
+    if (
+      document.hidden &&
+      typeof Notification !== 'undefined' &&
+      Notification.permission === 'granted'
+    ) {
+      try {
+        new Notification(title, { body });
+      } catch {
+        // ignore notification failure
+      }
+    }
+  };
+
+  const handleToggleNotifications = async () => {
+    const next = !notificationsEnabled;
+    setNotificationsEnabled(next);
+    if (
+      next &&
+      typeof Notification !== 'undefined' &&
+      Notification.permission === 'default'
+    ) {
+      try {
+        await Notification.requestPermission();
+      } catch {
+        // ignore permission failure
+      }
+    }
+  };
+
+  const handleToggleTheme = () => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  };
+
   const resetInteractionState = () => {
-    setTypingUsers({});
     setReplyingTo(null);
     setEditingMessageId(null);
     setEditingText('');
@@ -170,12 +323,30 @@ export default function App() {
       }
     });
 
+    newSocket.on('onlineDirectory', (list) => {
+      if (!Array.isArray(list)) return;
+      const others = list.filter((u) => u.clientId !== clientId);
+      setOnlineDirectory(others);
+      setKnownPeers((prev) => {
+        const next = { ...prev };
+        others.forEach((u) => {
+          next[u.clientId] = u.username;
+        });
+        return next;
+      });
+    });
+
     newSocket.on('messageHistory', (history) => {
       setMessages(Array.isArray(history) ? history : []);
     });
 
     newSocket.on('receiveMessage', (msg) => {
       setMessages((prev) => [...prev, msg]);
+      const view = activeViewRef.current;
+      const fromOther = !msg.system && msg.senderId !== clientId;
+      if (fromOther && (document.hidden || view.type !== 'room')) {
+        triggerAlert(`#${msg.room} — ${msg.username}`, msg.message);
+      }
     });
 
     newSocket.on('messageUpdated', (updatedMsg) => {
@@ -183,6 +354,52 @@ export default function App() {
       setMessages((prev) =>
         prev.map((m) => (m.id === updatedMsg.id ? updatedMsg : m))
       );
+    });
+
+    newSocket.on('dmHistory', ({ dmKey, messages: history }) => {
+      if (!dmKey) return;
+      setDmThreads((prev) => ({
+        ...prev,
+        [dmKey]: Array.isArray(history) ? history : []
+      }));
+    });
+
+    newSocket.on('receiveDm', ({ dmKey, message: dmMsg }) => {
+      if (!dmKey || !dmMsg) return;
+      setDmThreads((prev) => ({
+        ...prev,
+        [dmKey]: [...(prev[dmKey] || []), dmMsg]
+      }));
+
+      if (dmMsg.senderId !== clientId) {
+        setKnownPeers((prev) => ({
+          ...prev,
+          [dmMsg.senderId]: dmMsg.username
+        }));
+        const view = activeViewRef.current;
+        const viewingThisDm =
+          view.type === 'dm' && view.targetClientId === dmMsg.senderId;
+
+        if (!viewingThisDm) {
+          setUnreadDms((prev) => ({
+            ...prev,
+            [dmMsg.senderId]: (prev[dmMsg.senderId] || 0) + 1
+          }));
+        }
+        if (!viewingThisDm || document.hidden) {
+          triggerAlert(`Direct Message from ${dmMsg.username}`, dmMsg.message);
+        }
+      }
+    });
+
+    newSocket.on('dmMessageUpdated', ({ dmKey, message: updatedMsg }) => {
+      if (!dmKey || !updatedMsg?.id) return;
+      setDmThreads((prev) => ({
+        ...prev,
+        [dmKey]: (prev[dmKey] || []).map((m) =>
+          m.id === updatedMsg.id ? updatedMsg : m
+        )
+      }));
     });
 
     newSocket.on('roomUsers', (data) => {
@@ -202,27 +419,91 @@ export default function App() {
       });
     });
 
+    newSocket.on('userDmTyping', ({ clientId: typingClientId, isTyping }) => {
+      if (!typingClientId) return;
+      setDmTypingUsers((prev) => {
+        const next = { ...prev };
+        if (isTyping) {
+          next[typingClientId] = true;
+        } else {
+          delete next[typingClientId];
+        }
+        return next;
+      });
+    });
+
     resetInteractionState();
+    setTypingUsers({});
+    setDmTypingUsers({});
+    setDmThreads({});
+    setUnreadDms({});
     setSocket(newSocket);
     setRoom(finalRoom);
+    setActiveView({ type: 'room', room: finalRoom });
     setJoined(true);
   };
 
-  // Switch room in-app without disconnecting
+  // Switch back to a room channel
   const handleSwitchRoom = (targetRoom) => {
     const cleanRoom = (targetRoom || '').trim();
-    if (!cleanRoom || cleanRoom === room || !socket || !isConnected) return;
+    if (!cleanRoom || !socket || !isConnected) return;
 
     if (typingTimeoutRef.current) {
       clearTimeout(typingTimeoutRef.current);
     }
-    socket.emit('typing', false);
+    if (activeView.type === 'dm') {
+      socket.emit('dmTyping', {
+        targetClientId: activeView.targetClientId,
+        isTyping: false
+      });
+    } else {
+      socket.emit('typing', false);
+    }
+
     resetInteractionState();
-    setMessages([]);
-    setOnlineUsers([]);
-    setRoom(cleanRoom);
+    setActiveView({ type: 'room', room: cleanRoom });
     setSidebarOpen(false);
-    socket.emit('switchRoom', { room: cleanRoom });
+
+    if (cleanRoom !== room) {
+      setTypingUsers({});
+      setMessages([]);
+      setOnlineUsers([]);
+      setRoom(cleanRoom);
+      socket.emit('switchRoom', { room: cleanRoom });
+    }
+    inputRef.current?.focus();
+  };
+
+  // Open 1-on-1 Direct Message chat
+  const handleOpenDm = (targetClientId, targetUsername) => {
+    if (!targetClientId || targetClientId === clientId || !socket || !isConnected) return;
+
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+    }
+    if (activeView.type === 'room') {
+      socket.emit('typing', false);
+    } else {
+      socket.emit('dmTyping', {
+        targetClientId: activeView.targetClientId,
+        isTyping: false
+      });
+    }
+
+    resetInteractionState();
+    setKnownPeers((prev) => ({ ...prev, [targetClientId]: targetUsername }));
+    setUnreadDms((prev) => {
+      const next = { ...prev };
+      delete next[targetClientId];
+      return next;
+    });
+    setActiveView({
+      type: 'dm',
+      targetClientId,
+      targetUsername
+    });
+    setSidebarOpen(false);
+    socket.emit('openDm', { targetClientId });
     inputRef.current?.focus();
   };
 
@@ -234,7 +515,6 @@ export default function App() {
     handleSwitchRoom(cleanRoom);
   };
 
-  // Handle Leave Room
   const handleLeave = () => {
     if (socket) {
       socket.disconnect();
@@ -243,52 +523,78 @@ export default function App() {
     setJoined(false);
     setMessages([]);
     setOnlineUsers([]);
+    setOnlineDirectory([]);
+    setTypingUsers({});
+    setDmTypingUsers({});
+    setDmThreads({});
+    setUnreadDms({});
     resetInteractionState();
     setIsConnected(false);
   };
 
-  // Handle sending message
   const handleSendMessage = (e) => {
     e?.preventDefault();
     if (!message.trim() || !socket || !isConnected) return;
 
-    socket.emit('sendMessage', {
-      message: message.trim(),
-      room,
-      replyTo: replyingTo
-        ? {
-            id: replyingTo.id,
-            username: replyingTo.username,
-            message: replyingTo.message
-          }
-        : null
-    });
+    const replyPayload = replyingTo
+      ? {
+          id: replyingTo.id,
+          username: replyingTo.username,
+          message: replyingTo.message
+        }
+      : null;
+
+    if (activeView.type === 'dm') {
+      socket.emit('sendDm', {
+        targetClientId: activeView.targetClientId,
+        targetUsername: activeView.targetUsername,
+        message: message.trim(),
+        replyTo: replyPayload
+      });
+      socket.emit('dmTyping', {
+        targetClientId: activeView.targetClientId,
+        isTyping: false
+      });
+    } else {
+      socket.emit('sendMessage', {
+        message: message.trim(),
+        room,
+        replyTo: replyPayload
+      });
+      socket.emit('typing', false);
+    }
 
     setMessage('');
     setReplyingTo(null);
-
     if (typingTimeoutRef.current) {
       clearTimeout(typingTimeoutRef.current);
     }
-    socket.emit('typing', false);
     inputRef.current?.focus();
   };
 
-  // Handle input change and typing indicator
   const handleInputChange = (e) => {
     setMessage(e.target.value);
-
     if (!socket || !isConnected) return;
 
-    socket.emit('typing', true);
-
-    if (typingTimeoutRef.current) {
-      clearTimeout(typingTimeoutRef.current);
+    if (activeView.type === 'dm') {
+      socket.emit('dmTyping', {
+        targetClientId: activeView.targetClientId,
+        isTyping: true
+      });
+      if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = setTimeout(() => {
+        socket.emit('dmTyping', {
+          targetClientId: activeView.targetClientId,
+          isTyping: false
+        });
+      }, 1500);
+    } else {
+      socket.emit('typing', true);
+      if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = setTimeout(() => {
+        socket.emit('typing', false);
+      }, 1500);
     }
-
-    typingTimeoutRef.current = setTimeout(() => {
-      socket.emit('typing', false);
-    }, 1500);
   };
 
   const handleAddEmoji = (emoji) => {
@@ -296,7 +602,6 @@ export default function App() {
     inputRef.current?.focus();
   };
 
-  // Reply, Edit, Delete, Reaction actions
   const handleStartReply = (msg) => {
     setReplyingTo({
       id: msg.id,
@@ -323,25 +628,25 @@ export default function App() {
     const trimmed = editingText.trim();
     if (!trimmed || !socket || !isConnected) return;
 
-    socket.emit('editMessage', { messageId, newMessage: trimmed });
+    socket.emit('editMessage', {
+      messageId,
+      newMessage: trimmed,
+      dmKey: activeDmKey
+    });
     setEditingMessageId(null);
     setEditingText('');
   };
 
   const handleDeleteMessage = (messageId) => {
     if (!socket || !isConnected) return;
-    socket.emit('deleteMessage', { messageId });
-    if (editingMessageId === messageId) {
-      handleCancelEdit();
-    }
-    if (replyingTo?.id === messageId) {
-      setReplyingTo(null);
-    }
+    socket.emit('deleteMessage', { messageId, dmKey: activeDmKey });
+    if (editingMessageId === messageId) handleCancelEdit();
+    if (replyingTo?.id === messageId) setReplyingTo(null);
   };
 
   const handleToggleReaction = (messageId, emoji) => {
     if (!socket || !isConnected) return;
-    socket.emit('toggleReaction', { messageId, emoji });
+    socket.emit('toggleReaction', { messageId, emoji, dmKey: activeDmKey });
     setOpenReactionForId(null);
   };
 
@@ -356,10 +661,42 @@ export default function App() {
     }, 1600);
   };
 
+  // Merge online directory with any offline peers that have unread/open DM history
+  const dmContactsMap = new Map();
+  onlineDirectory.forEach((u) => {
+    dmContactsMap.set(u.clientId, {
+      clientId: u.clientId,
+      username: u.username,
+      room: u.room,
+      online: true
+    });
+  });
+  Object.keys(unreadDms).forEach((peerId) => {
+    if (!dmContactsMap.has(peerId)) {
+      dmContactsMap.set(peerId, {
+        clientId: peerId,
+        username: knownPeers[peerId] || 'User',
+        room: null,
+        online: false
+      });
+    }
+  });
+  const dmContacts = Array.from(dmContactsMap.values());
+  const totalUnreadDms = Object.values(unreadDms).reduce((acc, n) => acc + n, 0);
+
   // Render Join View
   if (!joined) {
     return (
       <div className="join-container">
+        <button
+          type="button"
+          className="theme-fab"
+          onClick={handleToggleTheme}
+          title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+        >
+          {theme === 'dark' ? '☀️ Light' : '🌙 Dark'}
+        </button>
+
         <div className="join-card">
           <div className="join-header">
             <div className="join-icon-badge">
@@ -367,8 +704,8 @@ export default function App() {
                 <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
               </svg>
             </div>
-            <h1>Modern Chat</h1>
-            <p>Connect and chat in real-time with your team</p>
+            <h1>Chat Application</h1>
+            <p>Connect and chat in real-time with channels &amp; direct messages</p>
           </div>
 
           <form onSubmit={handleJoin}>
@@ -457,8 +794,6 @@ export default function App() {
     );
   }
 
-  const typingNames = Object.values(typingUsers);
-
   // Render Main Chat View
   return (
     <div className="chat-layout">
@@ -490,7 +825,7 @@ export default function App() {
 
           <div className="room-list">
             {roomList.map((r) => {
-              const isActive = r.name === room;
+              const isActive = activeView.type === 'room' && r.name === room;
               return (
                 <button
                   key={r.name}
@@ -529,6 +864,52 @@ export default function App() {
             </button>
           </form>
 
+          {/* Direct Messages Section */}
+          <div className="sidebar-title" style={{ marginTop: '20px' }}>
+            <span>Direct Messages</span>
+            {totalUnreadDms > 0 ? (
+              <span className="unread-badge">{totalUnreadDms}</span>
+            ) : (
+              <span>{dmContacts.length}</span>
+            )}
+          </div>
+
+          <div className="dm-list">
+            {dmContacts.length === 0 ? (
+              <div className="dm-empty">No other users online yet</div>
+            ) : (
+              dmContacts.map((peer) => {
+                const isActiveDm =
+                  activeView.type === 'dm' &&
+                  activeView.targetClientId === peer.clientId;
+                const unread = unreadDms[peer.clientId] || 0;
+                return (
+                  <button
+                    key={peer.clientId}
+                    type="button"
+                    className={`dm-nav-item ${isActiveDm ? 'active' : ''}`}
+                    onClick={() => handleOpenDm(peer.clientId, peer.username)}
+                  >
+                    <div
+                      className="user-avatar dm-avatar"
+                      style={{ background: getAvatarColor(peer.username) }}
+                    >
+                      {peer.username.substring(0, 2).toUpperCase()}
+                      {peer.online && <span className="online-dot" />}
+                    </div>
+                    <div className="dm-peer-info">
+                      <span className="dm-peer-name">{peer.username}</span>
+                      {peer.room && (
+                        <span className="dm-peer-room">in #{peer.room}</span>
+                      )}
+                    </div>
+                    {unread > 0 && <span className="unread-badge">{unread}</span>}
+                  </button>
+                );
+              })
+            )}
+          </div>
+
           <div className="sidebar-title" style={{ marginTop: '20px' }}>
             <span>Online in #{room}</span>
             <span style={{ color: 'var(--success)' }}>{onlineUsers.length}</span>
@@ -547,7 +928,18 @@ export default function App() {
                     <span className="online-dot" />
                   </div>
                   <span className="user-name">{u.username}</span>
-                  {isMe && <span className="you-tag">YOU</span>}
+                  {isMe ? (
+                    <span className="you-tag">YOU</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="dm-quick-btn"
+                      title={`Message ${u.username}`}
+                      onClick={() => handleOpenDm(u.clientId, u.username)}
+                    >
+                      DM
+                    </button>
+                  )}
                 </div>
               );
             })}
@@ -583,25 +975,63 @@ export default function App() {
               </svg>
             </button>
             <div className="chat-header-title">
-              <span className="room-name">#{room}</span>
-              <span className="room-users-count">({onlineUsers.length} online)</span>
+              {activeView.type === 'dm' ? (
+                <>
+                  <span className="room-name">@{activeView.targetUsername}</span>
+                  <span className="room-users-count">Direct Message</span>
+                </>
+              ) : (
+                <>
+                  <span className="room-name">#{room}</span>
+                  <span className="room-users-count">({onlineUsers.length} online)</span>
+                </>
+              )}
             </div>
           </div>
 
-          <div className="status-indicator">
-            <span className={`status-dot ${isConnected ? '' : 'disconnected'}`} />
-            <span>{isConnected ? 'Connected' : 'Reconnecting...'}</span>
+          <div className="header-controls">
+            <button
+              type="button"
+              className={`header-icon-btn ${notificationsEnabled ? 'active' : ''}`}
+              onClick={handleToggleNotifications}
+              title={notificationsEnabled ? 'Notifications enabled' : 'Notifications muted'}
+            >
+              {notificationsEnabled ? '🔔' : '🔕'}
+            </button>
+
+            <button
+              type="button"
+              className="header-icon-btn"
+              onClick={handleToggleTheme}
+              title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+            >
+              {theme === 'dark' ? '☀️' : '🌙'}
+            </button>
+
+            <div className="status-indicator">
+              <span className={`status-dot ${isConnected ? '' : 'disconnected'}`} />
+              <span>{isConnected ? 'Connected' : 'Reconnecting...'}</span>
+            </div>
           </div>
         </header>
 
         {/* Message Feed */}
         <div className="message-feed">
           <div className="welcome-banner">
-            <h3>Welcome to #{room}!</h3>
-            <p>This is the start of the #{room} channel. React, reply, edit, or switch rooms anytime.</p>
+            {activeView.type === 'dm' ? (
+              <>
+                <h3>Direct Message with @{activeView.targetUsername}</h3>
+                <p>Private 1-on-1 conversation. Only you and {activeView.targetUsername} can see these messages.</p>
+              </>
+            ) : (
+              <>
+                <h3>Welcome to #{room}!</h3>
+                <p>This is the start of the #{room} channel. React, reply, edit, DM teammates, or switch rooms anytime.</p>
+              </>
+            )}
           </div>
 
-          {messages.map((msg) => {
+          {displayedMessages.map((msg) => {
             if (msg.system) {
               return (
                 <div key={msg.id} className="message-row system">
@@ -618,9 +1048,8 @@ export default function App() {
               ([, reactors]) => Array.isArray(reactors) && reactors.length > 0
             );
 
-            // Check live deleted status for replied-to message if still in feed
             const liveReplyTarget = msg.replyTo?.id
-              ? messages.find((m) => m.id === msg.replyTo.id)
+              ? displayedMessages.find((m) => m.id === msg.replyTo.id)
               : null;
             const replyText = liveReplyTarget?.deleted
               ? 'This message was deleted'
@@ -657,7 +1086,6 @@ export default function App() {
                   </div>
 
                   <div className="bubble-wrapper">
-                    {/* Floating Action Toolbar */}
                     {!msg.deleted && !isEditing && (
                       <div
                         className={`message-actions ${
@@ -721,7 +1149,6 @@ export default function App() {
                       </div>
                     )}
 
-                    {/* Message Content / Edit Form / Deleted State */}
                     {msg.deleted ? (
                       <div className="bubble-content deleted">
                         This message was deleted
@@ -763,12 +1190,11 @@ export default function App() {
                             <span className="reply-quote-text">{replyText}</span>
                           </button>
                         )}
-                        <span>{msg.message}</span>
+                        <span>{renderMessageText(msg.message)}</span>
                       </div>
                     )}
                   </div>
 
-                  {/* Reaction Pills */}
                   {!msg.deleted && reactionEntries.length > 0 && (
                     <div className={`reaction-bar ${isMe ? 'me' : 'other'}`}>
                       {reactionEntries.map(([emoji, reactors]) => {
@@ -798,7 +1224,7 @@ export default function App() {
 
         {/* Typing indicator */}
         <div className="typing-indicator-bar">
-          {typingNames.length > 0 && (
+          {activeTypingNames.length > 0 && (
             <>
               <div className="typing-dots">
                 <span className="typing-dot" />
@@ -806,8 +1232,8 @@ export default function App() {
                 <span className="typing-dot" />
               </div>
               <span>
-                {typingNames.join(', ')}{' '}
-                {typingNames.length === 1 ? 'is' : 'are'} typing...
+                {activeTypingNames.join(', ')}{' '}
+                {activeTypingNames.length === 1 ? 'is' : 'are'} typing...
               </span>
             </>
           )}
@@ -858,6 +1284,8 @@ export default function App() {
               placeholder={
                 replyingTo
                   ? `Reply to ${replyingTo.username}...`
+                  : activeView.type === 'dm'
+                  ? `Message @${activeView.targetUsername}...`
                   : `Message #${room}...`
               }
               value={message}
