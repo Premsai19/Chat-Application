@@ -3,7 +3,7 @@
   "version": "2.0.0",
   "description": "Full-stack Real-Time Multi-Room Chat Application with Express, Socket.IO, and React (Vite)",
   "scripts": {
-    "install:all": "npm install && npm --prefix server install && npm --prefix client install",
+    "install:all": "npm install && node -e \"const cp=require('child_process');cp.execSync('npm install',{cwd:'server',stdio:'inherit'});cp.execSync('npm install',{cwd:'client',stdio:'inherit'})\"",
     "start": "npm --prefix server start",
     "server": "npm --prefix server start",
     "server:dev": "npm --prefix server run dev",
